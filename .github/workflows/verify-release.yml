@@ -1,0 +1,172 @@
+name: Verify Release Assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify (vX.Y.Z)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = ([string]$env:RELEASE_TAG).Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Unsupported release tag '$tag'; expected vX.Y.Z."
+          }
+          $version = $Matches[1]
+          @(
+            "tag=$tag"
+            "version=$version"
+            "zip_name=NetMaintenanceWin-$version.zip"
+            "sha_name=NetMaintenanceWin-$version.sha256"
+            "update_name=NetMaintenanceWin-$version.update.json"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Verifying $tag for $env:REPO"
+
+      - name: Download release assets from GitHub API
+        shell: pwsh
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          SHA_NAME: ${{ steps.meta.outputs.sha_name }}
+          UPDATE_NAME: ${{ steps.meta.outputs.update_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent" = "netmaintenance-release-verifier"
+          }
+          $apiUrl = "https://api.github.com/repos/$env:REPO/releases/tags/$env:RELEASE_TAG"
+          $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
+          $outDir = Join-Path $env:RUNNER_TEMP "release-verify-$env:RELEASE_TAG"
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          foreach ($name in @($env:ZIP_NAME, $env:SHA_NAME, $env:UPDATE_NAME)) {
+            $asset = @($release.assets) | Where-Object { $_.name -eq $name } | Select-Object -First 1
+            if ($null -eq $asset) { throw "Release asset missing: $name" }
+            if ([int64]$asset.size -le 0) { throw "Release asset is empty: $name" }
+            $dest = Join-Path $outDir $name
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dest -Headers @{ "User-Agent" = "netmaintenance-release-verifier" } -ErrorAction Stop
+            Write-Host "Downloaded $name ($($asset.size) bytes)"
+          }
+
+      - name: Verify hashes, metadata, zip layout and signature
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          SHA_NAME: ${{ steps.meta.outputs.sha_name }}
+          UPDATE_NAME: ${{ steps.meta.outputs.update_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "release-verify-$env:RELEASE_TAG"
+          $zipPath = Join-Path $dir $env:ZIP_NAME
+          $shaPath = Join-Path $dir $env:SHA_NAME
+          $updatePath = Join-Path $dir $env:UPDATE_NAME
+          foreach ($p in @($zipPath, $shaPath, $updatePath)) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing downloaded asset: $p" }
+          }
+
+          $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaText = [System.IO.File]::ReadAllText($shaPath).Trim()
+          if ($shaText -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            throw "Invalid .sha256 content: $shaText"
+          }
+          $expectedHash = $Matches[1].ToLowerInvariant()
+          $listedFile = $Matches[2].Trim()
+          if ($listedFile -ne $env:ZIP_NAME) {
+            throw "SHA256 file lists '$listedFile', expected '$($env:ZIP_NAME)'."
+          }
+          if ($expectedHash -ne $actualHash) {
+            throw "SHA256 mismatch: expected $expectedHash, actual $actualHash"
+          }
+
+          $update = [System.IO.File]::ReadAllText($updatePath) | ConvertFrom-Json
+          if ([string]$update.version -ne $env:VERSION) {
+            throw "update.json version '$($update.version)' != '$($env:VERSION)'"
+          }
+          if ([string]$update.asset_name -ne $env:ZIP_NAME) {
+            throw "update.json asset_name '$($update.asset_name)' != '$($env:ZIP_NAME)'"
+          }
+          if (([string]$update.sha256).ToLowerInvariant() -ne $actualHash) {
+            throw "update.json sha256 does not match actual zip SHA256"
+          }
+          if ($update.signed -isnot [bool]) {
+            throw "update.json signed must be a boolean"
+          }
+          $zipLength = (Get-Item -LiteralPath $zipPath).Length
+          if ([int64]$update.size -ne [int64]$zipLength) {
+            throw "update.json size $($update.size) != actual $zipLength"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            foreach ($name in $entryNames) {
+              if ($name -match '(^|/)\.\.(/|$)' -or $name -match '^[/\\]' -or $name -match '^[A-Za-z]:') {
+                throw "Unsafe path in zip: $name"
+              }
+            }
+            $manifestEntry = $archive.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq "manifest.json" } | Select-Object -First 1
+            if ($null -eq $manifestEntry) { throw "Release zip is missing manifest.json at archive root" }
+            if (@($entryNames | Where-Object { $_ -like "App/*" }).Count -eq 0) { throw "Release zip is missing App/ payload" }
+            $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
+            try {
+              $manifest = $reader.ReadToEnd() | ConvertFrom-Json
+            } finally {
+              $reader.Dispose()
+            }
+            if ([string]$manifest.version -ne $env:VERSION) {
+              throw "manifest.json version '$($manifest.version)' != '$($env:VERSION)'"
+            }
+            if ($manifest.signed -isnot [bool]) { throw "manifest.json signed must be a boolean" }
+            if ($manifest.signed -ne $update.signed) { throw "manifest.json signed flag does not match update.json" }
+            foreach ($file in @($manifest.files)) {
+              if ($null -eq $file -or [string]::IsNullOrWhiteSpace([string]$file.path)) {
+                throw "manifest.json contains an invalid file entry"
+              }
+              $rel = ([string]$file.path) -replace '\\', '/'
+              if ($entryNames -notcontains $rel) {
+                throw "manifest.json lists missing zip entry: $rel"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          if ($update.signed) {
+            Write-Host "signed=true; verifying Authenticode signatures under App/*.exe"
+            $extractDir = Join-Path $dir "extracted"
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+            $exes = @(Get-ChildItem -LiteralPath (Join-Path $extractDir "App") -Recurse -Filter *.exe -File)
+            if ($exes.Count -eq 0) { throw "No .exe files found under App/" }
+            foreach ($exe in $exes) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+              if ($sig.Status -ne "Valid") {
+                throw "Invalid Authenticode signature for $($exe.Name): status=$($sig.Status)"
+              }
+            }
+            Write-Host "Authenticode signatures valid for $($exes.Count) executable(s)"
+          } else {
+            Write-Host "::warning title=Unsigned release::signed=false; this package is an unsigned internal test build."
+          }
+          Write-Host "Verified $env:RELEASE_TAG successfully: sha256=$actualHash size=$zipLength signed=$($update.signed)"
